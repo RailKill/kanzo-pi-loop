@@ -1,82 +1,73 @@
 # kanzo-pi-loop
 
-A one-file harness that feeds your local
+A one-file loop harness that feeds your local
 [Kanzo](https://github.com/emanuele-em/kanzo) board to the
-[pi coding agent](https://pi.dev), one task at a time.
+[pi coding agent](https://pi.dev), one card at a time.
 
 ```
-todo  --(harness claims)-->  doing  --(pi finishes)-->  review + handoff
+todo  --> (harness claims) -->  doing  --> (pi finishes) -->  review
 ```
 
-The harness owns the board; `pi` never moves tasks. Everything it does is done
+The harness controls the board; `pi` never moves tasks. Everything is done
 over Kanzo's HTTP MCP endpoint (`http://127.0.0.1:4242/mcp`) plus
 `kanzo export -f json` for reading task text and comments.
 
+
 ## Setup
 
-The harness is a single bash script — no build step. Just make it executable
+The harness is a single bash script. Just make it executable
 after cloning this repository:
 
 ```sh
-git clone <this repository's URL> && cd kanzo-pi-loop
+git clone https://github.com/RailKill/kanzo-pi-loop.git && cd kanzo-pi-loop
 chmod +x kanzo-pi-loop
 ```
+Ensure your environment can run: `jq`, `curl`, `kanzo`, and `pi`.
 
-Its only dependencies are `jq`, `curl`, `kanzo`, and `pi`.
-
-To put it on `PATH`, either add this directory to `PATH` or link the script
-somewhere that already is:
-
-```sh
-export PATH="$PWD:$PATH"      # or:
-mkdir -p ~/bin && ln -s "$PWD/kanzo-pi-loop" ~/bin/kanzo-pi-loop
-```
-
-Check it:
+Check if it works:
 
 ```sh
 kanzo-pi-loop version
-kanzo-pi-loop dry-run      # next task + exact prompt, changes nothing
+kanzo-pi-loop dry-run               # next task + exact prompt, changes nothing
 ```
 
-## Use
+
+## Usage
 
 ```sh
 kanzo-pi-loop                       # loop forever over the todo column
+kanzo-pi-loop status                # service state, log tail, board summary
 kanzo-pi-loop --detached            # run in the background, shell returns
 kanzo-pi-loop --once                # claim and run one task, then exit
-kanzo-pi-loop --system-prompt-file rules.md
 kanzo-pi-loop --project api         # restrict to one project
 kanzo-pi-loop --filter "auth bug"   # only tasks matching these words
-kanzo-pi-loop --workdir-for api=~/src/api --workdir-for web=~/src/web
-kanzo-pi-loop --max-tasks 3 --idle-timeout 3600
-kanzo-pi-loop --poll-secs 5         # check the board every 5s, not 20s
-kanzo-pi-loop recover               # tasks stranded in doing
-kanzo-pi-loop recover --yes         # ...and put them back into todo
-kanzo-pi-loop status                # service state, log tail, board summary
+kanzo-pi-loop --idle-timeout 60     # exit if no tasks for 60 seconds
 ```
 
 `run` is the default command. The full flag reference is below, and
-`kanzo-pi-loop help` prints the same list.
+`kanzo-pi-loop help` prints the same list. Most flags have a matching
+environment variable.
+
 
 ### Polling
 
-When the todo column is empty, the loop doesn't exit (that's `--wait`, the
-default): it sleeps `--poll-secs` seconds (default 20) and checks the board
-again, indefinitely. `--idle-timeout N` bounds that — the loop exits after N
-idle seconds (`0` = wait forever), which is handy for cron-style or
-ci-style usage. Exit code 3 means there was nothing to do.
+When the todo column is empty, the loop doesn't exit, it sleeps
+`--poll-secs` seconds (default 20) and checks the board again, indefinitely.
+`--idle-timeout N` limits that. The loop exits after N
+idle seconds (`0` = wait forever), which is handy for cron-style usage.
+Exit code 3 means there was nothing to do.
 
-### Working directories
+
+### Working Directories
 
 The harness picks a working directory per project, in this order:
 
-1. **`--workdir-for slug=dir`** — takes one `slug=dir` pair and is
+1. **`--workdir-for slug=dir`** takes one `slug=dir` pair and is
    repeatable, so one project per flag:
 
    ```sh
-   kanzo-pi-loop --workdir-for my-project-slug=dir1 \
-                 --workdir-for another-slug=dir2
+   kanzo-pi-loop --workdir-for my-project=~/dir1 \
+                 --workdir-for another-project=~/dir2
    ```
 
 2. **The Kanzo project's repo link**, when it names a local directory
@@ -84,29 +75,13 @@ The harness picks a working directory per project, in this order:
    `https://github.com/me/api`, `git@github.com:me/api.git` and `me/api`
    are recognized as URLs and skipped.
 
-3. **`--workdir DIR`** (or `$KANZO_WORKDIR`), when you set one explicitly —
+3. **`--workdir DIR`** (or `$KANZO_WORKDIR`), when you set one explicitly,
    every project then runs in that same directory.
 
 4. **Nothing set?** The harness creates one subdirectory per project slug
    under the working directory (`<workdir>/<slug>`, cwd by default) so work
    from different projects never mixes, and runs each project there.
 
-### Run in the background
-
-`--detached` starts the loop in the background (`setsid`, or `nohup` where
-`setsid` is missing) and exits right away, so the loop survives closing the
-terminal — no service install needed:
-
-```sh
-kanzo-pi-loop --detached --max-tasks 5
-# kanzo-pi-loop detached: pid 1234
-# output: ~/.local/state/kanzo-pi-loop/detached.log
-# stop:   kill 1234
-```
-
-The loop's own output lands in `detached.log`; events keep going to
-`harness.log` as usual. `kill <pid>` stops it, and the `flock` on the log
-dir still prevents a second loop from starting alongside it.
 
 ### Notifications
 
@@ -125,17 +100,27 @@ systemctl --user edit kanzo-pi-loop
 # Environment=TELEGRAM_CHAT_ID=...
 ```
 
-### Exit codes
 
-| code | meaning                                                  |
-|------|----------------------------------------------------------|
-| 0    | finished cleanly (or `--max-tasks`/`--idle-timeout` hit) |
-| 1    | a task failed, or a precondition failed                  |
-| 2    | bad usage                                                |
-| 3    | nothing to do                                            |
-| 4    | board unreachable                                        |
+## What Lands on the Board
 
-## Flags
+* On claim: the task moves to **doing** and gets a short "claimed, started a
+  pi run in DIR" comment (skip with `--no-start-comment`).
+* On success: **review**, with `pi`'s final reply posted verbatim as the
+  handoff comment, plus a pointer to the full log.
+* On failure (or the `--on-failure todo` retry budget running out): the task
+  goes to **review** with `escalated: true` and the tail of the output, so a
+  broken task cannot be re-claimed forever. Kanzo offers escalated tasks to
+  `next_task` again.
+* On SIGINT/SIGTERM: the running `pi` is stopped and the task is returned
+  with an "interrupted" note.
+* Comments are capped at 12 KiB (the board allows 16 KiB) with a truncation
+  marker.
+
+Per-task transcripts: `~/.local/state/kanzo-pi-loop/tasks/<project>_<n>.log`.
+Harness events: `~/.local/state/kanzo-pi-loop/harness.log`.
+
+
+## Arguments Reference List
 
 Everything `kanzo-pi-loop` accepts, grouped the way `help` prints it. Most
 flags also have a matching environment variable (see the next section).
@@ -152,7 +137,7 @@ flags also have a matching environment variable (see the next section).
 | `status`            | service state, log tail, and a board summary      |
 | `help`, `version`   | print the usage text, or the version              |
 
-### Board options
+### Board Options
 
 | flag                 | what it does                                    |
 |----------------------|-------------------------------------------------|
@@ -162,7 +147,7 @@ flags also have a matching environment variable (see the next section).
 | `--workdir-for S=D`  | workdir for one project; repeatable             |
 | `--no-start-comment` | skip the "claimed, started" comment on the task |
 
-### pi options
+### pi Options
 
 | flag                     | what it does                                     |
 |--------------------------|--------------------------------------------------|
@@ -173,7 +158,7 @@ flags also have a matching environment variable (see the next section).
 | `--system-prompt-file P` | same, but the text comes from a file             |
 | `--trust-project`        | pass pi `--approve` so project-local `.pi` loads |
 
-### Loop options
+### Loop Options
 
 | flag                | what it does                                         |
 |---------------------|------------------------------------------------------|
@@ -188,19 +173,19 @@ flags also have a matching environment variable (see the next section).
 | `--on-failure MODE` | where failed tasks go: `review`, `todo` or `doing`   |
 | `--max-retries N`   | attempts before a todo-retry parks in review         |
 
-### Recover options
+### Recover Options
 
 | flag          | what it does                                          |
 |---------------|-------------------------------------------------------|
 | `--yes`, `-y` | with `recover`, move the stuck tasks back into `todo` |
 
-### Service options
+### Service Options
 
 | flag                  | what it does                    |
 |-----------------------|---------------------------------|
 | `--service-name NAME` | systemd unit name (default: `kanzo-pi-loop`) |
 
-### General options
+### General Options
 
 | flag               | what it does                                        |
 |--------------------|-----------------------------------------------------|
@@ -212,11 +197,12 @@ flags also have a matching environment variable (see the next section).
 | `-h`, `--help`     | print the usage text                                |
 | `-V`, `--version`  | print the version                                   |
 
-## Environment variables
+
+## Environment Variables
 
 Settings that have a flag usually work as an environment variable too, which
 is the easy way to configure the systemd service or a cron job. Flags win
-over the environment, and the environment wins over built-in defaults.
+over environment variables. Environment variables wins over built-in defaults.
 
 | variable             | what it does                                         |
 |----------------------|------------------------------------------------------|
@@ -247,10 +233,11 @@ A couple of subtleties worth knowing:
   `--workdir`) means "one directory for everything" and turns off the auto
   per-project subdirectories.
 
-## systemd
+
+## systemd Service
 
 ```sh
-kanzo-pi-loop install-service                 # writes + enables the user unit
+kanzo-pi-loop install-service
 systemctl --user start kanzo-pi-loop
 journalctl --user -u kanzo-pi-loop -f
 kanzo-pi-loop uninstall-service
@@ -275,25 +262,19 @@ To have the board come up first even without `kanzo.service`, keep
 `kanzo.service` enabled (`kanzo service install`, if your build has it) or
 start the board before the loop.
 
-## What lands on the board
 
-* On claim: the task moves to **doing** and gets a short "claimed, started a
-  pi run in DIR" comment (skip with `--no-start-comment`).
-* On success: **review**, with `pi`'s final reply posted verbatim as the
-  handoff comment, plus a pointer to the full log.
-* On failure (or the `--on-failure todo` retry budget running out): the task
-  goes to **review** with `escalated: true` and the tail of the output, so a
-  broken task cannot be re-claimed forever — Kanzo offers escalated tasks to
-  `next_task` again.
-* On SIGINT/SIGTERM: the running `pi` is stopped and the task is returned
-  with an "interrupted" note.
-* Comments are capped at 12 KiB (the board allows 16 KiB) with a truncation
-  marker.
+### Exit Codes
 
-Per-task transcripts: `~/.local/state/kanzo-pi-loop/tasks/<project>_<n>.log`.
-Harness events: `~/.local/state/kanzo-pi-loop/harness.log`.
+| code | meaning                                                  |
+|------|----------------------------------------------------------|
+| 0    | finished cleanly (or `--max-tasks`/`--idle-timeout` hit) |
+| 1    | a task failed, or a precondition failed                  |
+| 2    | bad usage                                                |
+| 3    | nothing to do                                            |
+| 4    | board unreachable                                        |
 
-## Safety notes
+
+## Safety Notes
 
 * `pi` runs with `--print` and no trust prompts. Project-local `.pi`
   resources are not loaded unless you pass `--trust-project` (which adds
