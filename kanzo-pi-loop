@@ -1,0 +1,1067 @@
+#!/usr/bin/env bash
+#
+# kanzo-pi-loop - run the pi coding agent over a Kanzo board.
+#
+# The harness owns the board transitions, pi owns the work:
+#
+#   1. claim   next_task           todo -> doing   (top todo, P0 first)
+#   2. comment add_comment         "harness: started"
+#   3. run     pi --print <task>   in the project workdir
+#   4. hand off update_task        doing -> review, pi's final reply becomes
+#                                  the comment (on failure the task goes back
+#                                  per --on-failure and gets escalated)
+#
+# Run it as a standalone executable (./kanzo-pi-loop run), detached from the
+# terminal (--detached), or as a systemd user service (install-service).
+#
+# Needs bash, curl, jq, kanzo and pi on PATH. The board is read over Kanzo's
+# HTTP MCP endpoint (config.toml: mcp_http = true); task text comes from
+# `kanzo export -f json`.
+
+set -uo pipefail
+
+VERSION="1.3.0"
+
+# ---------------------------------------------------------------- defaults ---
+
+KANZO_URL="${KANZO_URL:-http://127.0.0.1:4242}"
+KANZO_HOME="${KANZO_HOME:-$HOME/kanzo}"
+KANZO_PROJECT="${KANZO_PROJECT:-}"
+
+# Where pi works. --workdir (or KANZO_WORKDIR) pins one directory for every
+# project; with neither, each project gets its own subdirectory (see
+# workdir_for below). WORKDIR_EXPLICIT tells those two cases apart.
+WORKDIR_EXPLICIT=0
+[[ -n "${KANZO_WORKDIR:-}" ]] && WORKDIR_EXPLICIT=1
+KANZO_WORKDIR="${KANZO_WORKDIR:-$PWD}"
+
+PI_BIN="${PI_BIN:-pi}"
+PI_MODEL="${PI_MODEL:-}"
+MODEL_EXPLICIT=0        # 1 only when --model was passed on the command line
+PI_TIMEOUT="${PI_TIMEOUT:-3600}"
+
+POLL_SECS="${POLL_SECS:-20}"
+IDLE_TIMEOUT="${IDLE_TIMEOUT:-0}"    # 0 = wait forever when idle
+MAX_TASKS="${MAX_TASKS:-0}"          # 0 = unlimited
+ON_FAILURE="${ON_FAILURE:-review}"   # review (stuck) | todo (retry) | doing
+MAX_RETRIES="${MAX_RETRIES:-2}"      # failing todo tasks park in review
+
+HTTP_TIMEOUT="${HTTP_TIMEOUT:-20}"
+LOG_DIR="${LOG_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/kanzo-pi-loop}"
+
+WORKDIR_MAP=""                # "slug=dir" pairs, one per line
+START_COMMENT=1
+VERBOSE=0
+DETACHED=0
+ORIGINAL_ARGS=("$@")          # kept for --detached: re-exec self minus the flag
+
+RUN_MODE="run"                # run | dry-run | once
+declare -a PI_EXTRA_ARGS=()
+
+usage() {
+  cat <<'EOF'
+kanzo-pi-loop - run the pi coding agent over a Kanzo board
+
+Usage:
+  kanzo-pi-loop [command] [options]
+
+Commands:
+  run                  Loop over the todo column (default)
+  dry-run              Show the next task and the prompt; change nothing
+  recover              List tasks stuck in doing; with --yes return them to
+                       todo
+  install-service      Write and enable the systemd user service
+  uninstall-service    Stop and remove the user service
+  status               Show service status and the tail of the log
+  help                 This text
+  version              Print the version
+
+Board options:
+  --project SLUG       Kanzo project slug (default: $KANZO_PROJECT, else all)
+  --filter TEXT        Extra board filter, e.g. "tag:bug" or "-status:blocked"
+  --workdir DIR        Directory pi runs in for every project
+                       (default: $KANZO_WORKDIR, else the cwd)
+  --workdir-for S=D    Workdir for project S (repeatable; overrides --workdir)
+                       With neither, the Kanzo project's repo link is used when
+                       it names a local directory; otherwise a <workdir>/<slug>
+                       subdirectory is created per project, so the projects
+                       never mix.
+  --no-start-comment   Do not post a "started" comment on the task
+
+pi options:
+  --pi PATH            pi executable (default: $PI_BIN, else "pi")
+  --model PATTERN      pi --model, e.g. anthropic/claude-sonnet-4.5
+  --pi-arg ARG         Extra pi argument (repeatable, e.g. --thinking high)
+  --system-prompt TEXT pi --append-system-prompt (repeatable)
+  --system-prompt-file PATH
+                       Read text from PATH into pi's system prompt (repeatable)
+  --trust-project      Pass pi --approve (load project-local .pi resources)
+
+Loop options:
+  --detached           Run in the background (setsid, or nohup as a fallback)
+                       and exit; the loop outlives this shell
+  --once               Claim and run one task, then exit
+  --wait               Keep polling when the todo column is empty (default)
+  --no-wait            Exit as soon as the todo column is empty
+  --poll-secs N        Seconds to sleep between polls (default: 20)
+  --idle-timeout N     Exit after N idle seconds; 0 = forever (default: 0)
+  --max-tasks N        Stop after N tasks; 0 = unlimited (default: 0)
+  --timeout SECS       Kill pi after SECS (default: 3600)
+  --on-failure MODE    Where a failed task goes: review (default), todo, or
+                       doing. review matches Kanzo's "stuck" convention; todo
+                       retries.
+  --max-retries N      With --on-failure todo, park the task in review once it
+                       has failed N times (default: 2, 0 = never park)
+
+Recover options:
+  --yes, -y            With recover, move the stuck tasks back to todo
+
+Service options (install-service):
+  --service-name NAME  Unit name (default: kanzo-pi-loop)
+
+Environment and logging:
+  --kanzo-url URL      Board URL (default: $KANZO_URL, i.e. port 4242 locally)
+  --kanzo-home DIR     Data folder for `kanzo export` (default: ~/kanzo)
+  --log-dir DIR        Logs (default: ~/.local/state/kanzo-pi-loop)
+  --quiet, -q          Only warnings and errors on the harness's own stdout
+  --verbose, -v        Show pi's output on the harness's stdout too
+  -h, --help           This text
+  -V, --version        Print the version
+
+Notifications:
+  Set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in the environment and the
+  loop sends a Telegram message when a task finishes, fails, or the loop
+  ends. install-service does not bake the token into the unit file; use a
+  systemd drop-in with an Environment= line if you want it for the service.
+
+Exit status: 0 ok, 1 error, 2 bad usage, 3 nothing to do, 4 board unreachable.
+EOF
+}
+
+die()  { printf 'kanzo-pi-loop: %s\n' "$1" >&2; exit "${2:-1}"; }
+warn() { printf 'kanzo-pi-loop: %s\n' "$*" >&2; }
+note() { (( VERBOSE )) && printf 'kanzo-pi-loop: %s\n' "$*" >&2; return 0; }
+log()  {
+  local line
+  line="$(date -u '+%Y-%m-%dT%H:%M:%SZ') $*"
+  printf '%s\n' "$line" >>"$LOG_DIR/harness.log" 2>/dev/null || true
+  if (( ! QUIET )); then printf '%s\n' "$line"; fi
+}
+
+need() {
+  command -v "$1" >/dev/null 2>&1 || die "missing required command: $1" 1
+}
+
+# ------------------------------------------------------------ arg parsing ---
+
+QUIET=0
+COMMAND=""
+WAIT_WHEN_IDLE=1
+
+while (( $# )); do
+  case "$1" in
+    run|dry-run|recover|install-service|uninstall-service|status|version)
+      COMMAND="$1"; shift ;;
+    help|-h|--help)
+      COMMAND="help"; shift ;;
+    --project)
+      KANZO_PROJECT="${2:?--project needs a value}"; shift 2 ;;
+    --filter)
+      FILTER="${2:?--filter needs a value}"; shift 2 ;;
+    --workdir)
+      KANZO_WORKDIR="${2:?--workdir needs a value}"
+      WORKDIR_EXPLICIT=1; shift 2 ;;
+    --workdir-for)
+      WORKDIR_MAP+="$2"$'\n'; shift 2 ;;
+    --no-start-comment)
+      START_COMMENT=0; shift ;;
+    --pi)
+      PI_BIN="${2:?--pi needs a value}"; shift 2 ;;
+    --model)
+      PI_MODEL="${2:?--model needs a value}"; MODEL_EXPLICIT=1; shift 2 ;;
+    --pi-arg)
+      PI_EXTRA_ARGS+=("$2"); shift 2 ;;
+    --system-prompt)
+      PI_EXTRA_ARGS+=(--append-system-prompt "$2"); shift 2 ;;
+    --system-prompt-file)
+      _SPF="${2:?--system-prompt-file needs a value}"
+      [[ -r "$_SPF" ]] || die "cannot read prompt file: $_SPF" 2
+      PI_EXTRA_ARGS+=(--append-system-prompt "$(<"$_SPF")"); shift 2 ;;
+    --trust-project)
+      PI_EXTRA_ARGS+=(--approve); shift ;;
+    --detached)
+      DETACHED=1; shift ;;
+    --once)
+      RUN_MODE="once"; WAIT_WHEN_IDLE=0; shift ;;
+    --wait)
+      WAIT_WHEN_IDLE=1; shift ;;
+    --no-wait)
+      WAIT_WHEN_IDLE=0; shift ;;
+    --poll-secs)
+      POLL_SECS="${2:?--poll-secs needs a value}"; shift 2 ;;
+    --idle-timeout)
+      IDLE_TIMEOUT="${2:?--idle-timeout needs a value}"; shift 2 ;;
+    --max-tasks)
+      MAX_TASKS="${2:?--max-tasks needs a value}"; shift 2 ;;
+    --max-retries)
+      MAX_RETRIES="${2:?--max-retries needs a value}"; shift 2 ;;
+    --yes|-y)
+      RECOVER_YES=1; shift ;;
+    --timeout)
+      PI_TIMEOUT="${2:?--timeout needs a value}"; shift 2 ;;
+    --on-failure)
+      ON_FAILURE="${2:?--on-failure needs a value}"; shift 2 ;;
+    --service-name)
+      SERVICE_NAME="${2:?--service-name needs a value}"; shift 2 ;;
+    --kanzo-url)
+      KANZO_URL="${2:?--kanzo-url needs a value}"; shift 2 ;;
+    --kanzo-home)
+      KANZO_HOME="${2:?--kanzo-home needs a value}"; shift 2 ;;
+    --log-dir)
+      LOG_DIR="${2:?--log-dir needs a value}"; shift 2 ;;
+    --quiet|-q)
+      QUIET=1; VERBOSE=0; shift ;;
+    --verbose|-v)
+      VERBOSE=1; QUIET=0; shift ;;
+    -V|--version)
+      COMMAND="version"; shift ;;
+    *) die "unknown argument: $1 (try 'kanzo-pi-loop help')" 2 ;;
+  esac
+done
+
+: "${SERVICE_NAME:=kanzo-pi-loop}"
+: "${FILTER:=}"
+COMMAND="${COMMAND:-run}"
+
+case "$ON_FAILURE" in
+  todo|review|doing) ;;
+  *) die "--on-failure must be todo, review or doing" 2 ;;
+esac
+[[ "$POLL_SECS" =~ ^[0-9]+$ ]] \
+  || die "--poll-secs must be a non-negative integer" 2
+[[ "$IDLE_TIMEOUT" =~ ^[0-9]+$ ]] \
+  || die "--idle-timeout must be a non-negative integer" 2
+[[ "$MAX_TASKS" =~ ^[0-9]+$ ]] \
+  || die "--max-tasks must be a non-negative integer" 2
+[[ "$MAX_RETRIES" =~ ^[0-9]+$ ]] \
+  || die "--max-retries must be a non-negative integer" 2
+: "${RECOVER_YES:=0}"
+[[ "$PI_TIMEOUT" =~ ^[0-9]+$ ]] && (( PI_TIMEOUT > 0 )) \
+  || die "--timeout must be a positive integer" 2
+
+if [[ "$COMMAND" == "help" ]]; then usage; exit 0; fi
+if [[ "$COMMAND" == "version" ]]; then echo "kanzo-pi-loop $VERSION"; exit 0; fi
+
+need jq
+if [[ "$COMMAND" != "install-service" \
+      && "$COMMAND" != "uninstall-service" ]]; then
+  need curl
+fi
+
+# Half-configured Telegram is almost certainly a typo; say so and stay quiet.
+if [[ -n "${TELEGRAM_BOT_TOKEN:-}" || -n "${TELEGRAM_CHAT_ID:-}" ]] \
+   && [[ -z "${TELEGRAM_BOT_TOKEN:-}" || -z "${TELEGRAM_CHAT_ID:-}" ]]; then
+  warn "set both TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID for Telegram" \
+    "notifications; ignoring the one that is set"
+fi
+
+mkdir -p "$LOG_DIR" "$LOG_DIR/tasks" 2>/dev/null \
+  || die "cannot create log dir $LOG_DIR" 1
+LOG_FILE="$LOG_DIR/harness.log"
+
+# ------------------------------------------------------------- kanzo mcp ----
+
+MCP_SID=""
+MCP_ID=0
+
+mcp_post() { # json-rpc body -> response on stdout, empty on transport failure
+  local body="$1"
+  curl -sS -m "$HTTP_TIMEOUT" -X POST "$KANZO_URL/mcp" \
+    -H 'Content-Type: application/json' \
+    -H 'Accept: application/json, text/event-stream' \
+    ${MCP_SID:+-H "mcp-session-id: $MCP_SID"} \
+    --data-binary "$body" 2>/dev/null
+}
+
+mcp_json() { # keep only the JSON records of a possibly-SSE response
+  printf '%s\n' "$1" | sed -n 's/^data: //p' | grep '^{' \
+    || printf '%s\n' "$1" | grep '^{' \
+    || true
+}
+
+mcp_init() {
+  local init_body headers
+  init_body='{"jsonrpc":"2.0","id":0,"method":"initialize","params":'
+  init_body+='{"protocolVersion":"2024-11-05","capabilities":{},'
+  init_body+='"clientInfo":{"name":"kanzo-pi-loop","version":"'"$VERSION"'"}}}'
+
+  headers="$(curl -sS -m "$HTTP_TIMEOUT" -D - -o /dev/null \
+    -X POST "$KANZO_URL/mcp" \
+    -H 'Content-Type: application/json' \
+    -H 'Accept: application/json, text/event-stream' \
+    -d "$init_body" 2>/dev/null)" || return 1
+
+  MCP_SID="$(printf '%s' "$headers" | tr -d '\r' \
+    | awk 'tolower($1)=="mcp-session-id:"{print $2}')"
+  [[ -n "$MCP_SID" ]] || return 1
+  mcp_post '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+    >/dev/null || true
+  return 0
+}
+
+mcp_tool() { # tool-name arguments-json -> result text on stdout
+  local tool="$1" args="$2" body line json text
+  MCP_ID=$(( MCP_ID + 1 ))
+  body="$(jq -nc --argjson id "$MCP_ID" --arg n "$tool" --argjson a "$args" \
+    '{jsonrpc:"2.0",id:$id,method:"tools/call",params:{name:$n,arguments:$a}}')" || return 1
+
+  for attempt in 1 2; do
+    line="$(mcp_post "$body")"
+    json="$(mcp_json "$line" | head -n1)"
+    if [[ -z "$json" ]]; then
+      (( attempt == 2 )) && return 1
+      mcp_init || return 1
+      continue
+    fi
+    if jq -e '.error' >/dev/null 2>&1 <<<"$json"; then
+      die "kanzo $tool failed: $(jq -r '.error.message' <<<"$json")" 4
+    fi
+    text="$(jq -r \
+      '[(.result.content // [])[] | select(.type=="text") | .text] | join("\n")' <<<"$json")"
+    if [[ "$(jq -r '.result.isError // false' <<<"$json")" == "true" ]]; then
+      warn "kanzo $tool reported an error: $text"
+      return 1
+    fi
+    printf '%s\n' "$text"
+    return 0
+  done
+  return 1
+}
+
+board_up() { mcp_init >/dev/null 2>&1; }
+
+# ---------------------------------------------------------- notifications ---
+
+# Off unless both env vars are set; failures warn but never break the loop.
+# Off unless both env vars are set; failures warn but never break the loop.
+telegram_notify() { # text -> send when token and chat id are both set
+  local text="$1"
+  [[ -n "${TELEGRAM_BOT_TOKEN:-}" && -n "${TELEGRAM_CHAT_ID:-}" ]] || return 0
+  curl -sS -m "$HTTP_TIMEOUT" \
+    -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+    --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
+    --data-urlencode "text=$text" \
+    --data-urlencode "disable_web_page_preview=true" >/dev/null 2>&1 \
+    || warn "telegram notification failed"
+  return 0
+}
+
+# ---------------------------------------------------------- board helpers ---
+
+# A project's repo link can name a local directory. The board also holds plain
+# GitHub links (https://..., git@..., owner/repo); those are not directories,
+# so only entries that look like a path are used (/..., ~..., ./..., ../...).
+repo_workdir_for() { # project slug -> directory, or empty
+  local slug="$1" entries raw p
+  entries="$(kanzo --home "$KANZO_HOME" export -f json 2>/dev/null \
+    | jq -r --arg s "$slug" \
+      '((.projects[] | select(.slug == $s)
+         | ((.repos // []) + (.repo_urls // []))) | .[])' \
+      2>/dev/null)" || return 0
+  while IFS= read -r raw; do
+    [[ -z "$raw" ]] && continue
+    case "$raw" in
+      http://*|https://*|ssh://*|git://*|file://*) continue ;;  # online URLs
+      git@*|*@*:*) continue ;;     # scp-style git URLs, owner/repo and friends
+      /*|./|../|~*) ;;             # anything else that looks like a path
+      *) continue ;;
+    esac
+    p="${raw/#\~/$HOME}"
+    if [[ -d "$p" ]]; then printf '%s' "$p"; return 0; fi
+    note "repo link for $slug is not a directory ($p); ignoring it"
+  done <<<"$entries"
+  return 0
+}
+
+workdir_for() { # project slug -> directory
+  local slug="$1" pair dir
+  if [[ -n "$WORKDIR_MAP" ]]; then
+    while IFS= read -r pair; do
+      [[ -z "$pair" ]] && continue
+      if [[ "${pair%%=*}" == "$slug" ]]; then
+        printf '%s' "${pair#*=}"; return 0
+      fi
+    done <<<"$WORKDIR_MAP"
+  fi
+  if (( ! WORKDIR_EXPLICIT )); then
+    dir="$(repo_workdir_for "$slug")"
+    [[ -n "$dir" ]] && { printf '%s' "$dir"; return 0; }
+    # Nothing specified anywhere: give each project its own subdirectory so
+    # work from different projects never mixes.
+    dir="$KANZO_WORKDIR/$slug"
+    mkdir -p "$dir" 2>/dev/null || warn "cannot create per-project workdir $dir"
+    printf '%s' "$dir"
+    return 0
+  fi
+  printf '%s' "$KANZO_WORKDIR"
+}
+
+board_tasks() { # json array of every task in scope, in board order
+  local out
+  out="$(kanzo --home "$KANZO_HOME" export -f json 2>/dev/null)" || return 1
+  jq -c --arg project "$KANZO_PROJECT" '
+    [ .projects[]
+      | . as $p
+      | (if $project == "" or $p.slug == $project
+         then .tasks[] else empty end)
+      | {key: .key, title: .title, status: .status,
+         project: $p.slug, human: .human,
+         waits_on: (.waits_on // [])}
+    ]' <<<"$out"
+}
+
+# next_task is the authority for claiming (it takes P0 first and skips blocked
+# work); this mirrors it closely enough for dry-run previews.
+next_claimable() { # tasks-json -> key, or empty
+  jq -r '
+    . as $all
+    | [ $all[]
+        | select(.human == false and .status == "todo")
+        | . as $t
+        | select([ $all[] | . as $c
+                   | select(($t.waits_on // []) | index($c.key))
+                   | select(.status != "done") ] | length == 0)
+      ][0].key // empty'
+}
+
+next_task_key() { # -> task key, or empty when nothing is claimable
+  local args out key
+  args="$(jq -nc --arg p "$KANZO_PROJECT" --arg f "$FILTER" \
+    '{project: (if $p == "" then "all" else $p end)} + (if $f == "" then {} else {filter:$f} end)')"
+  # An empty todo column is a normal answer, not an error: return success with
+  # no key so the caller can tell "nothing to do" apart from "board broken".
+  out="$(mcp_tool next_task "$args")" || return 1
+  [[ -z "$out" ]] && return 0
+  key="$(grep -oE '[A-Za-z0-9_.-]+#[0-9]+' <<<"$out" | head -n1)"
+  printf '%s' "$key"
+  return 0
+}
+
+# Failure bookkeeping lives in a small tab-separated file so a task that keeps
+# failing cannot be retried forever (next_task offers escalated tasks again).
+RETRY_FILE="$LOG_DIR/retries.tsv"
+
+retry_count() { # key -> attempts recorded so far
+  [[ -r "$RETRY_FILE" ]] || { printf '0'; return 0; }
+  awk -F'\t' -v k="$1" \
+    '$1 == k {print $2; found=1} END {if (!found) print 0}' "$RETRY_FILE"
+}
+
+bump_retries() { # key count -> rewrite the file
+  local key="$1" count="$2" tmp
+  tmp="$(mktemp)"
+  [[ -r "$RETRY_FILE" ]] \
+    && awk -F'\t' -v k="$key" '$1 != k' "$RETRY_FILE" >"$tmp"
+  printf '%s\t%s\n' "$key" "$count" >>"$tmp"
+  mv "$tmp" "$RETRY_FILE"
+}
+
+clear_retries() { # key -> forget its failure count
+  [[ -r "$RETRY_FILE" ]] || return 0
+  local tmp; tmp="$(mktemp)"
+  awk -F'\t' -v k="$1" '$1 != k' "$RETRY_FILE" >"$tmp" \
+    && mv "$tmp" "$RETRY_FILE"
+  rm -f "$tmp"
+}
+
+task_record() { # key -> the task's JSON from the export, or empty
+  kanzo --home "$KANZO_HOME" export -f json 2>/dev/null \
+    | jq -c --arg k "$1" \
+      '[ .projects[].tasks[] | select(.key == $k) ][0] // empty' 2>/dev/null
+}
+
+set_status() { # key status comment-file [escalate]
+  local key="$1" status="$2" comment_file="${3:-}" escalate="${4:-}" body
+  [[ -n "$comment_file" && -r "$comment_file" ]] || comment_file=/dev/null
+  local src
+  src="$(clamp_comment "$comment_file")"; clear_truncated
+  body="$(jq -nc --arg id "$key" --arg s "$status" --rawfile c "$src" \
+    --argjson esc "$([[ -n "$escalate" ]] && echo true || echo false)" '
+      {id:$id, status:$s, comment:$c}
+      + (if $esc then {escalated:true} else {} end)')"
+  mcp_tool update_task "$body" >/dev/null \
+    || warn "could not move $key to $status"
+}
+
+MAX_COMMENT_BYTES=12000   # the board allows 16 KiB; leave room for the header
+TRUNCATED_COMMENT=""
+
+# The board caps comments at 16 KiB, so shrink anything bigger first and hand
+# back the path to use. Callers follow up with clear_truncated.
+clamp_comment() { # file -> path to use as the comment source
+  local file="$1" size
+  size="$(wc -c <"$file" 2>/dev/null | tr -d '[:space:]')"
+  [[ "$size" =~ ^[0-9]+$ ]] || size=0
+  if (( size > MAX_COMMENT_BYTES )); then
+    TRUNCATED_COMMENT="$(mktemp)"
+    { cat "$file"; printf '\n\n[comment truncated by kanzo-pi-loop]\n'; } \
+      | head -c "$MAX_COMMENT_BYTES" >"$TRUNCATED_COMMENT"
+    printf '%s' "$TRUNCATED_COMMENT"
+  else
+    printf '%s' "$file"
+  fi
+}
+
+clear_truncated() {
+  if [[ -n "$TRUNCATED_COMMENT" ]]; then
+    rm -f "$TRUNCATED_COMMENT"; TRUNCATED_COMMENT=""
+  fi
+  return 0
+}
+
+post_comment() { # key comment-file
+  local key="$1" file="$2" src
+  [[ -r "$file" ]] || return 0
+  src="$(clamp_comment "$file")"; clear_truncated
+  # add_comment takes `body` (update_task takes `comment`) and an author.
+  mcp_tool add_comment "$(jq -nc --arg id "$key" --rawfile c "$src" \
+    '{id:$id, body:$c, author:"kanzo-pi-loop"}')" >/dev/null \
+    || warn "could not comment on $key"
+}
+
+# ------------------------------------------------------------- pi prompt ----
+
+build_prompt() { # key -> prompt on stdout
+  local key="$1" rec title desc comments project workdir
+  rec="$(task_record "$key")"
+  if [[ -z "$rec" ]]; then
+    warn "task $key is not on the board; prompting with the key only"
+    rec='{}'
+  fi
+  title="$(jq -r '.title // ""' <<<"$rec")"
+  desc="$(jq -r '.description // ""' <<<"$rec")"
+  comments="$(jq -r \
+    '(.comments // [])[] | "- \(.created_at) \(.author): \(.body)"' \
+    <<<"$rec")"
+  project="${key%%#*}"
+  workdir="$(workdir_for "$project")"
+
+  cat <<EOF
+You are running headless inside an automated Kanban work loop. No user is
+watching, so you cannot ask questions: make reasonable decisions and finish.
+
+Board task: $key
+Project:    $project
+Working directory: $workdir  (this is already your working directory)
+Title:      $title
+
+Task description:
+---
+${desc:-(none - treat the title as the whole task)}
+---
+
+Latest comments from the board:
+---
+${comments:-(none)}
+---
+
+Do the work now, in the working directory above. Rules:
+
+- Actually make the changes and run the verification the task implies.
+- Do not move this task between Kanban columns; the harness owns the board.
+- Do not create extra Kanban tasks unless the task itself asks for that.
+- If you are truly blocked, say so plainly in the handoff instead of guessing.
+
+Your final reply is posted verbatim as a comment on $key when the harness moves
+it to review, so write it for a person reading the board later. End that reply
+with a handoff: these four lines, each filled in, even when the task was tiny
+and even when nothing was left to do.
+
+Completed: <what you actually did>
+Remaining: <nothing, or what is left and why>
+Verified: <what you ran or checked, and the result>
+Next step: <what a reviewer should do>
+
+Put any detail a reviewer needs above those four lines.
+EOF
+}
+
+# ------------------------------------------------------------- one task -----
+
+CURRENT_KEY=""
+PI_PID=""
+SHUTTING_DOWN=0
+
+cleanup_child() {
+  if [[ -n "$PI_PID" ]] && kill -0 "$PI_PID" 2>/dev/null; then
+    kill -TERM "$PI_PID" 2>/dev/null || true
+    sleep 2
+    kill -KILL "$PI_PID" 2>/dev/null || true
+  fi
+}
+
+on_signal() {
+  SHUTTING_DOWN=1
+  warn "signal received, stopping after the current step"
+  cleanup_child
+  if [[ -n "$CURRENT_KEY" ]]; then
+    local f; f="$(mktemp)"
+    printf 'The harness was interrupted by a signal;\n' >"$f"
+    printf 'the pi run was stopped early.\n' >>"$f"
+    set_status "$CURRENT_KEY" "$ON_FAILURE" "$f" escalate
+    rm -f "$f"
+    CURRENT_KEY=""
+  fi
+  exit 130
+}
+trap on_signal INT TERM
+
+run_task() { # key -> 0 when pi finished cleanly
+  local key="$1" workdir project prompt_file log_file started rc
+  project="${key%%#*}"
+  workdir="$(workdir_for "$project")"
+  log_file="$LOG_DIR/tasks/$(tr '/#:' '___' <<<"$key").log"
+
+  if [[ ! -d "$workdir" ]]; then
+    # next_task already moved this task to doing, so leave a trail rather than
+    # letting it sit there forever.
+    warn "workdir for $key does not exist: $workdir"
+    local f; f="$(mktemp)"
+    {
+      printf 'The harness could not start this task: '
+      printf 'the working directory does not exist.\n\n'
+      printf '  %s\n\n' "$workdir"
+      printf 'Point the harness at it with --workdir DIR,\n'
+      printf -- '--workdir-for %s=DIR,\n' "$project"
+      printf 'or with a local directory in the project\x27s repo link.\n'
+    } >"$f"
+    set_status "$key" "$ON_FAILURE" "$f" escalate
+    rm -f "$f"
+    return 1
+  fi
+
+  prompt_file="$(mktemp)"
+  build_prompt "$key" >"$prompt_file"
+
+  if (( START_COMMENT )); then
+    local s; s="$(mktemp)"
+    printf 'Claimed by kanzo-pi-loop; started a pi run in %s.' "$workdir" >"$s"
+    post_comment "$key" "$s"; rm -f "$s"
+  fi
+
+  local -a argv=("$PI_BIN" --print)
+  [[ -n "$PI_MODEL" ]] && argv+=(--model "$PI_MODEL")
+  ((${#PI_EXTRA_ARGS[@]})) && argv+=("${PI_EXTRA_ARGS[@]}")
+  argv+=(--name "kanzo-pi-loop $key")
+  argv+=("$(<"$prompt_file")")
+
+  log "running $key in $workdir (log: $log_file)"
+  started="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+  note "prompt for $key:"
+  (( VERBOSE )) && sed 's/^/    /' "$prompt_file" >&2
+
+  ( cd "$workdir" && exec timeout -k 10 "$PI_TIMEOUT" "${argv[@]}" ) \
+    >"$log_file" 2>&1 &
+  PI_PID=$!
+  wait "$PI_PID"; rc=$?
+  PI_PID=""
+  rm -f "$prompt_file"
+
+  log "$key finished with exit $rc after $(duration "$started")"
+
+  if (( rc == 0 )); then
+    clear_retries "$key"
+    local handoff; handoff="$(mktemp)"
+    {
+      printf 'pi run finished cleanly (%s -> %s), exit 0.\n\n' \
+        "$started" "$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+      head -c 14000 "$log_file"
+      printf '\n\n(full pi output: %s)\n' "$log_file"
+    } >"$handoff"
+    set_status "$key" review "$handoff"
+    rm -f "$handoff"
+    log "$key -> review"
+    local done_msg="$key finished cleanly in $workdir"
+    done_msg+=" ($(duration "$started"))"
+    telegram_notify "kanzo-pi-loop: $done_msg"
+    return 0
+  fi
+
+  # Kanzo re-offers escalated tasks to next_task, so a task that keeps failing
+  # would be retried forever. After MAX_RETRIES attempts it parks in review.
+  local fails target="$ON_FAILURE"
+  fails=$(( $(retry_count "$key") + 1 ))
+  bump_retries "$key" "$fails"
+  if (( MAX_RETRIES > 0 && fails >= MAX_RETRIES )) \
+     && [[ "$target" == "todo" ]]; then
+    target="review"
+    warn "$key failed $fails times; parking it in review instead of retrying"
+  fi
+
+  local fail; fail="$(mktemp)"
+  {
+    printf 'pi run failed (exit %s), started %s. Attempt %s.\n\n' \
+      "$rc" "$started" "$fails"
+    case $rc in
+      124|137) printf 'The run hit the %ss timeout and was killed.\n' \
+        "$PI_TIMEOUT" ;;
+      *)       printf 'pi exited with status %s.\n' "$rc" ;;
+    esac
+    printf '\nLast output:\n\n'
+    tail -c 7000 "$log_file"
+    printf '\n\n(full pi output: %s)\n' "$log_file"
+  } >"$fail"
+  set_status "$key" "$target" "$fail" escalate
+  rm -f "$fail"
+  log "$key -> $target (escalated, attempt $fails)"
+  telegram_notify \
+    "kanzo-pi-loop: $key FAILED (exit $rc, attempt $fails) in $workdir"
+  return 1
+}
+
+duration() { # start-iso -> human duration
+  local s e
+  s="$(date -u -d "$1" '+%s' 2>/dev/null)" || { printf 'unknown'; return; }
+  e="$(date -u '+%s')"
+  printf '%dm%02ds' $(( (e - s) / 60 )) $(( (e - s) % 60 ))
+}
+
+recover() { # move tasks left in doing (a killed run) back to todo
+  need kanzo
+  local tasks keys k f n=0
+  tasks="$(board_tasks)" || die "cannot read the board: is kanzo running?" 4
+  mapfile -t keys < <(jq -r \
+    '.[] | select(.status == "doing") | .key' <<<"$tasks")
+  if (( ${#keys[@]} == 0 )); then
+    echo "Nothing is stuck in doing."
+    return 0
+  fi
+  echo "Tasks left in doing:"
+  for k in "${keys[@]}"; do echo "  $k"; done
+  if (( ! RECOVER_YES )); then
+    echo
+    echo "These will not be picked up again until they move. Re-run with --yes"
+    echo "to return them to todo (they will be claimed from the top)."
+    return 0
+  fi
+  board_up || die "cannot reach the board at $KANZO_URL" 4
+  for k in "${keys[@]}"; do
+    f="$(mktemp)"
+    printf 'Returned to todo by "kanzo-pi-loop recover --yes":\n' >"$f"
+    printf 'the previous pi run did not finish.\n' >>"$f"
+    set_status "$k" todo "$f"; rm -f "$f"; n=$(( n + 1 ))
+  done
+  echo "Moved $n task(s) back to todo."
+}
+
+# ---------------------------------------------------------------- claims -----
+
+claim_and_run() { # -> 0 ran a task, 1 nothing to do, 2 error
+  local key
+  key="$(next_task_key)" || {
+    warn "next_task failed; is the board running?"
+    return 2
+  }
+  if [[ -z "$key" ]]; then return 1; fi
+  CURRENT_KEY="$key"
+  log "claimed $key"
+  local rc=0
+  run_task "$key" || rc=1
+  CURRENT_KEY=""
+  if (( rc == 0 )); then
+    DONE_COUNT=$(( DONE_COUNT + 1 ))
+  else
+    FAILED_COUNT=$(( FAILED_COUNT + 1 ))
+  fi
+  return 0
+}
+
+# ------------------------------------------------------------ dry run -------
+
+dry_run() {
+  local tasks key title project workdir
+  tasks="$(board_tasks)" || die "cannot read the board: is kanzo running?" 4
+  key="$(next_claimable <<<"$tasks")"
+  if [[ -z "$key" ]]; then
+    echo "Nothing claimable: no open agent task in todo."
+    jq -r '.[] | "  \(.key) [\(.status)]"
+      + (if .human then " human" else "" end) + " \(.title)"' <<<"$tasks"
+    echo "(kanzo next_task also ranks P0 first; this preview uses board order)"
+    return 3
+  fi
+  title="$(jq -r --arg k "$key" '.[] | select(.key==$k) | .title' <<<"$tasks")"
+  project="${key%%#*}"
+  workdir="$(workdir_for "$project")"
+  local pi_cmd="$PI_BIN"
+  [[ -n "$PI_MODEL" ]] && pi_cmd+=" --model $PI_MODEL"
+  ((${#PI_EXTRA_ARGS[@]})) && pi_cmd+=" ${PI_EXTRA_ARGS[*]}"
+
+  echo "Board:     $KANZO_URL (project: ${KANZO_PROJECT:-all})"
+  echo "Filter:    ${FILTER:-(none)}"
+  echo "Next task: $key - $title"
+  echo "Workdir:   $workdir"
+  echo "pi:        $pi_cmd"
+  echo "Then:      $key -> review, or -> $ON_FAILURE and escalated on failure"
+  echo
+  echo "Prompt that would be sent to pi:"
+  echo "------------------------------------------------------------"
+  build_prompt "$key"
+  echo "------------------------------------------------------------"
+  echo
+  echo "No board changes were made (next_task was not called)."
+  echo "Claiming itself skips human tasks and anything blocked by waits_on."
+}
+
+# --------------------------------------------------------------- service -----
+
+unit_path() {
+  printf '%s/.config/systemd/user/%s.service' "$HOME" "$SERVICE_NAME"
+}
+
+install_service() {
+  need systemctl
+  local pi_abs kanzo_abs unit wants_kanzo unit_path_dirs
+  pi_abs="$(command -v "$PI_BIN" 2>/dev/null)" \
+    || die "pi not found on PATH: $PI_BIN" 1
+  kanzo_abs="$(command -v kanzo 2>/dev/null)" \
+    || die "kanzo not found on PATH" 1
+  local self; self="$(readlink -f "$0")"
+  unit="$(unit_path)"
+
+  # Only pull in kanzo.service when it exists, so a missing unit is a warning
+  # rather than a failed start.
+  if systemctl --user cat kanzo.service >/dev/null 2>&1; then
+    wants_kanzo="kanzo.service"
+  fi
+
+  unit_path_dirs="$HOME/.local/share/pi-node/current/bin"
+  unit_path_dirs+=":$HOME/.cargo/bin:$HOME/.pi/agent/bin"
+  unit_path_dirs+=":/usr/local/bin:/usr/bin:/bin"
+
+  local -a env_lines=(
+    "Environment=PATH=$unit_path_dirs"
+    "Environment=KANZO_URL=$KANZO_URL"
+    "Environment=KANZO_HOME=$KANZO_HOME"
+    "Environment=PI_BIN=$pi_abs"
+    "Environment=LOG_DIR=$LOG_DIR"
+  )
+  [[ -n "$KANZO_PROJECT" ]] \
+    && env_lines+=("Environment=KANZO_PROJECT=$KANZO_PROJECT")
+  # Bake KANZO_WORKDIR only when it was asked for: with the auto per-project
+  # behaviour the service should keep creating <workdir>/<slug> itself.
+  (( WORKDIR_EXPLICIT )) \
+    && env_lines+=("Environment=KANZO_WORKDIR=$KANZO_WORKDIR")
+  # Only pin a model when it was asked for on the command line: an ambient
+  # PI_MODEL (say, from inside another pi session) should not get baked in.
+  if (( MODEL_EXPLICIT )) && [[ -n "$PI_MODEL" ]]; then
+    env_lines+=("Environment=PI_MODEL=$PI_MODEL")
+  elif [[ -n "$PI_MODEL" ]]; then
+    warn "ambient PI_MODEL=$PI_MODEL is not baked into the unit; \
+pass --model to pin it"
+  fi
+
+  local exec_args=(run --wait --poll-secs "$POLL_SECS")
+  [[ "$MAX_TASKS" != "0" ]] && exec_args+=(--max-tasks "$MAX_TASKS")
+  (( START_COMMENT )) || exec_args+=(--no-start-comment)
+  (( QUIET )) && exec_args+=(--quiet)
+  (( VERBOSE )) && exec_args+=(--verbose)
+  [[ -n "$FILTER" ]] && exec_args+=(--filter "$FILTER")
+  if [[ -n "$WORKDIR_MAP" ]]; then
+    local pair
+    while IFS= read -r pair; do
+      [[ -n "$pair" ]] && exec_args+=(--workdir-for "$pair")
+    done <<<"$WORKDIR_MAP"
+  fi
+  local quoted_exec="" a env_block=""
+  for a in "$self" "${exec_args[@]}"; do
+    a="\"$(printf '%s' "$a" | sed 's/\\/\\\\/g; s/"/\\"/g')\""
+    quoted_exec+="${quoted_exec:+ }$a"
+  done
+  for a in "${env_lines[@]}"; do env_block+="$a"$'\n'; done
+
+  cat >"$unit" <<EOF
+# Generated by kanzo-pi-loop install-service on $(date -u '+%F %T UTC').
+[Unit]
+Description=Kanzo pi work loop ($SERVICE_NAME)
+Documentation=file://$self
+After=network.target${wants_kanzo:+ $wants_kanzo}
+${wants_kanzo:+Wants=$wants_kanzo}
+
+[Service]
+Type=exec
+WorkingDirectory=$HOME
+ExecStart=$quoted_exec
+Restart=on-failure
+RestartSec=15
+KillMode=mixed
+TimeoutStopSec=60
+
+[Install]
+WantedBy=default.target
+EOF
+
+  # Splice the environment lines in just after [Service]; it keeps the heredoc
+  # above readable.
+  awk -v env="$env_block" \
+    '/^\[Service\]$/ {print; printf "%s", env; next} {print}' \
+    "$unit" >"$unit.tmp" && mv "$unit.tmp" "$unit"
+
+  chmod 644 "$unit"
+  systemctl --user daemon-reload || die "daemon-reload failed" 1
+  systemctl --user enable "$SERVICE_NAME.service" >/dev/null 2>&1 \
+    || warn "enable failed"
+  log "wrote $unit (enabled)."
+  log "Start it with: systemctl --user start $SERVICE_NAME"
+  echo "Wrote and enabled $unit"
+  echo "  start:   systemctl --user start $SERVICE_NAME"
+  echo "  logs:    journalctl --user -u $SERVICE_NAME -f"
+  echo "  status:  kanzo-pi-loop status"
+}
+
+uninstall_service() {
+  need systemctl
+  local unit; unit="$(unit_path)"
+  systemctl --user stop "$SERVICE_NAME.service" >/dev/null 2>&1 || true
+  systemctl --user disable "$SERVICE_NAME.service" >/dev/null 2>&1 || true
+  if [[ -f "$unit" ]]; then
+    rm -f "$unit"
+    systemctl --user daemon-reload || true
+    echo "Removed $unit"
+  fi
+}
+
+service_status() {
+  need systemctl
+  systemctl --user status "$SERVICE_NAME.service" --no-pager 2>&1 \
+    | head -n 20 || true
+  echo
+  echo "--- tail of $LOG_FILE ---"
+  tail -n 20 "$LOG_FILE" 2>/dev/null || echo "(no log yet)"
+  echo
+  echo "--- board ---"
+  kanzo --home "$KANZO_HOME" export -f json 2>/dev/null \
+    | jq -r '.projects[] | "\(.slug): \(.open) open of \(.total)"' \
+    || echo "(board unreachable)"
+}
+
+# ------------------------------------------------------------------ main -----
+
+# Re-exec this script in the background: setsid takes it out of the terminal's
+# session so it survives the shell that started it, nohup keeps it away from
+# SIGHUP. Output lands in $LOG_DIR/detached.log.
+detach_and_exit() {
+  local -a args=()
+  local a
+  for a in "${ORIGINAL_ARGS[@]}"; do
+    [[ "$a" == "--detached" ]] || args+=("$a")
+  done
+  local out="$LOG_DIR/detached.log" pid
+  # setsid takes it out of this terminal's session so it survives the shell;
+  # nohup is the fallback where setsid is missing. Run without job control so
+  # setsid does not fork, keeping $! the loop's real pid.
+  if command -v setsid >/dev/null 2>&1; then
+    setsid "$0" "${args[@]}" >>"$out" 2>&1 </dev/null &
+  else
+    nohup "$0" "${args[@]}" >>"$out" 2>&1 </dev/null &
+  fi
+  pid=$!
+  disown 2>/dev/null || true
+  log "detached loop as pid $pid (output: $out)"
+  printf 'kanzo-pi-loop detached: pid %s\n' "$pid"
+  printf 'output: %s\n' "$out"
+  printf 'stop:   kill %s\n' "$pid"
+  exit 0
+}
+
+main() {
+  if (( DETACHED )); then
+    detach_and_exit
+  fi
+
+  case "$COMMAND" in
+    install-service)   install_service; exit 0 ;;
+    uninstall-service) uninstall_service; exit 0 ;;
+    status)            service_status; exit 0 ;;
+    dry-run)           dry_run; exit $? ;;
+    recover)           recover; exit $? ;;
+  esac
+
+  need kanzo
+  command -v "$PI_BIN" >/dev/null 2>&1 || die "pi not found: $PI_BIN" 1
+
+  # one loop at a time
+  local lock="$LOG_DIR/loop.lock"
+  exec 9>"$lock"
+  flock -n 9 || die "another kanzo-pi-loop is already running (lock: $lock)" 1
+
+  if ! board_up; then
+    local msg="cannot reach the Kanzo board at $KANZO_URL"
+    msg+=" (is 'kanzo' running? is mcp_http = true?)"
+    die "$msg" 4
+  fi
+
+  DONE_COUNT=0
+  FAILED_COUNT=0
+  local idle_since=0 ran=0
+
+  local wd_note=""
+  (( WORKDIR_EXPLICIT )) || wd_note=" (auto per-project subdirs)"
+  log "loop start (project: ${KANZO_PROJECT:-all}, workdir:"
+  log "  $KANZO_WORKDIR$wd_note, pi: $PI_BIN, log: $LOG_DIR)"
+
+  while :; do
+    if (( MAX_TASKS > 0 && DONE_COUNT >= MAX_TASKS )); then
+      log "reached --max-tasks $MAX_TASKS; done"
+      break
+    fi
+
+    local rc=0
+    claim_and_run || rc=$?
+    ran=$(( ran + 1 ))
+
+    case $rc in
+      0)
+        idle_since=0
+        ;;
+      1)
+        # nothing to do
+        if [[ "$RUN_MODE" == "once" ]] || (( ! WAIT_WHEN_IDLE )); then
+          log "nothing to do; exiting"
+          (( ran > 1 )) && break
+          exit 3
+        fi
+        local now; now="$(date -u '+%s')"
+        if (( idle_since == 0 )); then
+          idle_since=$now
+          log "todo column is empty; polling every ${POLL_SECS}s"
+        fi
+        if (( IDLE_TIMEOUT > 0 )) \
+           && (( now - idle_since >= IDLE_TIMEOUT )); then
+          log "idle for ${IDLE_TIMEOUT}s; exiting"
+          exit 0
+        fi
+        sleep "$POLL_SECS"
+        ;;
+      2)
+        if [[ "$RUN_MODE" == "once" ]]; then
+          warn "board error; giving up after a single-task run"
+          exit 4
+        fi
+        warn "board error; retrying in ${POLL_SECS}s"
+        sleep "$POLL_SECS"
+        ;;
+    esac
+
+    if [[ "$RUN_MODE" == "once" ]]; then
+      log "single-task run finished"
+      break
+    fi
+  done
+
+  log "loop end (ran: $ran, completed: $DONE_COUNT, failed: $FAILED_COUNT)"
+  telegram_notify "kanzo-pi-loop: loop ended \
+(completed: $DONE_COUNT, failed: $FAILED_COUNT)"
+  (( FAILED_COUNT == 0 )) || exit 1
+}
+
+main "$@"
