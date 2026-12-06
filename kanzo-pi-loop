@@ -20,7 +20,7 @@
 
 set -uo pipefail
 
-VERSION="1.3.0"
+VERSION="1.0.0"
 
 # ---------------------------------------------------------------- defaults ---
 
@@ -342,7 +342,6 @@ board_up() { mcp_init >/dev/null 2>&1; }
 
 # ---------------------------------------------------------- notifications ---
 
-# Off unless both env vars are set; failures warn but never break the loop.
 # Off unless both env vars are set; failures warn but never break the loop.
 telegram_notify() { # text -> send when token and chat id are both set
   local text="$1"
