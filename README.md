@@ -87,8 +87,14 @@ The harness picks a working directory per project, in this order:
 
 Set `TELEGRAM_BOT_TOKEN` (from @BotFather) and `TELEGRAM_CHAT_ID` in the
 environment and the loop sends a Telegram message via the Bot API when a
-task finishes, when a task fails, and when the loop ends. Setting only one
-of the two prints a warning and leaves notifications off.
+task is picked up, when a task finishes, when a task fails, and when the
+loop ends. Setting only one of the two prints a warning and leaves
+notifications off. Add this to the end of `~/.bashrc`:
+
+```sh
+export TELEGRAM_BOT_TOKEN="..."     # secret from @BotFather
+export TELEGRAM_CHAT_ID="..."       # get chat ID from @userinfobot
+```
 
 The token is never baked into the systemd unit by `install-service`; for
 the service, add it with a drop-in instead:

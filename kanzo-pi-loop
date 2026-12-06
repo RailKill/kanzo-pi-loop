@@ -130,9 +130,10 @@ Environment and logging:
 
 Notifications:
   Set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in the environment and the
-  loop sends a Telegram message when a task finishes, fails, or the loop
-  ends. install-service does not bake the token into the unit file; use a
-  systemd drop-in with an Environment= line if you want it for the service.
+  loop sends a Telegram message when a task is picked up, finishes, fails,
+  or the loop ends. install-service does not bake the token into the unit
+  file; use a systemd drop-in with an Environment= line if you want it for
+  the service.
 
 Exit status: 0 ok, 1 error, 2 bad usage, 3 nothing to do, 4 board unreachable.
 EOF
@@ -764,6 +765,7 @@ claim_and_run() { # -> 0 ran a task, 1 nothing to do, 2 error
   if [[ -z "$key" ]]; then return 1; fi
   CURRENT_KEY="$key"
   log "claimed $key"
+  telegram_notify "kanzo-pi-loop: picked up $key"
   local rc=0
   run_task "$key" || rc=1
   CURRENT_KEY=""
