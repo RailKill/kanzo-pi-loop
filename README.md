@@ -42,6 +42,8 @@ kanzo-pi-loop --once                # claim and run one task, then exit
 kanzo-pi-loop --project api         # restrict to one project
 kanzo-pi-loop --filter "auth bug"   # only tasks matching these words
 kanzo-pi-loop --idle-timeout 60     # exit if no tasks for 60 seconds
+kanzo-pi-loop --on-success done     # finished tasks go straight to done,
+                                    # not to review
 ```
 
 `run` is the default command. The full flag reference is below, and
@@ -96,6 +98,8 @@ export TELEGRAM_BOT_TOKEN="..."     # secret from @BotFather
 export TELEGRAM_CHAT_ID="..."       # get chat ID from @userinfobot
 ```
 
+Remember to run `source ~/.bashrc` so the exported variables take effect.
+
 The token is never baked into the systemd unit by `install-service`; for
 the service, add it with a drop-in instead:
 
@@ -111,12 +115,17 @@ systemctl --user edit kanzo-pi-loop
 
 * On claim: the task moves to **doing** and gets a short "claimed, started a
   pi run in DIR" comment (skip with `--no-start-comment`).
-* On success: **review**, with `pi`'s final reply posted verbatim as the
-  handoff comment, plus a pointer to the full log.
+* On success: **review** (or **done** with `--on-success done`), with `pi`'s
+  final reply posted verbatim as the handoff comment, plus a pointer to the
+  full log.
 * On failure (or the `--on-failure todo` retry budget running out): the task
   goes to **review** with `escalated: true` and the tail of the output, so a
   broken task cannot be re-claimed forever. Kanzo offers escalated tasks to
   `next_task` again.
+* On a pickup problem (the working directory does not exist, say): the task
+  stays in **todo** but is marked **human**, so `next_task` skips it and it
+  never lands in review. Fix the problem, then `recover --yes` clears the
+  mark and hands it back to the agents.
 * On SIGINT/SIGTERM: the running `pi` is stopped and the task is returned
   with an "interrupted" note.
 * Comments are capped at 12 KiB (the board allows 16 KiB) with a truncation
@@ -137,7 +146,7 @@ flags also have a matching environment variable (see the next section).
 |---------------------|---------------------------------------------------|
 | `run`               | loop over the todo column (default)               |
 | `dry-run`           | show the next task and prompt; change nothing     |
-| `recover`           | list tasks stuck in `doing`; `--yes` returns them |
+| `recover`           | list harness' failed tasks; `--yes` returns them  |
 | `install-service`   | write and enable the systemd user service         |
 | `uninstall-service` | stop and remove the user service                  |
 | `status`            | service state, log tail, and a board summary      |
@@ -177,13 +186,14 @@ flags also have a matching environment variable (see the next section).
 | `--max-tasks N`     | stop after N tasks; 0 = unlimited (default: 0)       |
 | `--timeout SECS`    | kill pi after SECS (default: 3600)                   |
 | `--on-failure MODE` | where failed tasks go: `review`, `todo` or `doing`   |
+| `--on-success MODE` | where finished tasks go: `review` or `done`          |
 | `--max-retries N`   | attempts before a todo-retry parks in review         |
 
 ### Recover Options
 
 | flag          | what it does                                          |
 |---------------|-------------------------------------------------------|
-| `--yes`, `-y` | with `recover`, move the stuck tasks back into `todo` |
+| `--yes`, `-y` | with `recover`, move failed tasks back into `todo`    |
 
 ### Service Options
 
@@ -223,6 +233,7 @@ over environment variables. Environment variables wins over built-in defaults.
 | `IDLE_TIMEOUT`       | idle exit; `--idle-timeout` (default: 0, forever)    |
 | `MAX_TASKS`          | stop after N tasks; `--max-tasks` (0 = unlimited)    |
 | `ON_FAILURE`         | failure column; `--on-failure` (default: `review`)   |
+| `ON_SUCCESS`         | success column; `--on-success` (default: `review`)   |
 | `MAX_RETRIES`        | retry budget; `--max-retries` (default: 2)           |
 | `HTTP_TIMEOUT`       | seconds for board HTTP calls (default: 20; no flag)  |
 | `LOG_DIR`            | logs and state; `--log-dir`, under `~/.local/state`  |

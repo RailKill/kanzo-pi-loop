@@ -7,9 +7,11 @@
 #   1. claim   next_task           todo -> doing   (top todo, P0 first)
 #   2. comment add_comment         "harness: started"
 #   3. run     pi --print <task>   in the project workdir
-#   4. hand off update_task        doing -> review, pi's final reply becomes
-#                                  the comment (on failure the task goes back
-#                                  per --on-failure and gets escalated)
+#   4. hand off update_task        doing -> review (or done with --on-success),
+#                                  pi's final reply becomes the comment (on
+#                                  failure the task goes back per --on-failure
+#                                  and gets escalated; a task that could not
+#                                  even start is parked in todo, marked human)
 #
 # Run it as a standalone executable (./kanzo-pi-loop run), detached from the
 # terminal (--detached), or as a systemd user service (install-service).
@@ -44,6 +46,7 @@ POLL_SECS="${POLL_SECS:-20}"
 IDLE_TIMEOUT="${IDLE_TIMEOUT:-0}"    # 0 = wait forever when idle
 MAX_TASKS="${MAX_TASKS:-0}"          # 0 = unlimited
 ON_FAILURE="${ON_FAILURE:-review}"   # review (stuck) | todo (retry) | doing
+ON_SUCCESS="${ON_SUCCESS:-review}"   # review | done
 MAX_RETRIES="${MAX_RETRIES:-2}"      # failing todo tasks park in review
 
 HTTP_TIMEOUT="${HTTP_TIMEOUT:-20}"
@@ -68,8 +71,8 @@ Usage:
 Commands:
   run                  Loop over the todo column (default)
   dry-run              Show the next task and the prompt; change nothing
-  recover              List tasks stuck in doing; with --yes return them to
-                       todo
+  recover              List tasks stuck in doing, plus tasks the harness
+                       parked as human; with --yes return them to todo
   install-service      Write and enable the systemd user service
   uninstall-service    Stop and remove the user service
   status               Show service status and the tail of the log
@@ -109,12 +112,16 @@ Loop options:
   --timeout SECS       Kill pi after SECS (default: 3600)
   --on-failure MODE    Where a failed task goes: review (default), todo, or
                        doing. review matches Kanzo's "stuck" convention; todo
-                       retries.
+                       retries. A task that cannot even start (e.g. a missing
+                       workdir) stays in todo, marked human so the loop skips
+                       it, until "recover --yes" hands it back to the agents.
+  --on-success MODE    Where a cleanly finished task goes: review (default)
+                       or done.
   --max-retries N      With --on-failure todo, park the task in review once it
                        has failed N times (default: 2, 0 = never park)
 
 Recover options:
-  --yes, -y            With recover, move the stuck tasks back to todo
+  --yes, -y            With recover, move the listed tasks back to todo
 
 Service options (install-service):
   --service-name NAME  Unit name (default: kanzo-pi-loop)
@@ -212,6 +219,8 @@ while (( $# )); do
       PI_TIMEOUT="${2:?--timeout needs a value}"; shift 2 ;;
     --on-failure)
       ON_FAILURE="${2:?--on-failure needs a value}"; shift 2 ;;
+    --on-success)
+      ON_SUCCESS="${2:?--on-success needs a value}"; shift 2 ;;
     --service-name)
       SERVICE_NAME="${2:?--service-name needs a value}"; shift 2 ;;
     --kanzo-url)
@@ -237,6 +246,10 @@ COMMAND="${COMMAND:-run}"
 case "$ON_FAILURE" in
   todo|review|doing) ;;
   *) die "--on-failure must be todo, review or doing" 2 ;;
+esac
+case "$ON_SUCCESS" in
+  review|done) ;;
+  *) die "--on-success must be review or done" 2 ;;
 esac
 [[ "$POLL_SECS" =~ ^[0-9]+$ ]] \
   || die "--poll-secs must be a non-negative integer" 2
@@ -474,21 +487,59 @@ clear_retries() { # key -> forget its failure count
   rm -f "$tmp"
 }
 
+# A task the harness could not even start (say, a missing workdir) stays in
+# todo, marked human so next_task skips it. This file remembers which human
+# marks are the harness's own, so recover never touches tasks a person made
+# human themselves.
+PARK_FILE="$LOG_DIR/parked.tsv"
+
+park_task() { # key -> remember the harness parked it as human
+  printf '%s\t%s\n' "$1" "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" >>"$PARK_FILE"
+}
+
+unpark_task() { # key -> forget its park mark
+  [[ -r "$PARK_FILE" ]] || return 0
+  local tmp; tmp="$(mktemp)"
+  awk -F'\t' -v k="$1" '$1 != k' "$PARK_FILE" >"$tmp" \
+    && mv "$tmp" "$PARK_FILE"
+  rm -f "$tmp"
+}
+
 task_record() { # key -> the task's JSON from the export, or empty
   kanzo --home "$KANZO_HOME" export -f json 2>/dev/null \
     | jq -c --arg k "$1" \
       '[ .projects[].tasks[] | select(.key == $k) ][0] // empty' 2>/dev/null
 }
 
-set_status() { # key status comment-file [escalate]
-  local key="$1" status="$2" comment_file="${3:-}" escalate="${4:-}" body
+task_label() { # key -> 'key "title"' for messages; the bare key if unknown
+  local key="$1" rec title
+  rec="$(task_record "$key")"
+  if [[ -n "$rec" ]]; then
+    title="$(jq -r '.title // ""' <<<"$rec")"
+    [[ -n "$title" ]] && { printf '%s ("%s")' "$key" "$title"; return; }
+  fi
+  printf '%s' "$key"
+}
+
+# Flags: escalate (hand off to the user), human (mark it as the user's so
+# next_task skips it), unhuman (clear that mark). Kanzo clears escalated on a
+# task's next move; the human mark only clears when we say unhuman.
+set_status() { # key status comment-file [flags...]
+  local key="$1" status="$2" comment_file="${3:-}"
+  shift $(( $# > 3 ? 3 : $# )) 2>/dev/null || true
+  local flags=" $* " body
   [[ -n "$comment_file" && -r "$comment_file" ]] || comment_file=/dev/null
   local src
   src="$(clamp_comment "$comment_file")"; clear_truncated
   body="$(jq -nc --arg id "$key" --arg s "$status" --rawfile c "$src" \
-    --argjson esc "$([[ -n "$escalate" ]] && echo true || echo false)" '
+    --argjson esc "$([[ $flags == *' escalate '* ]] && echo true || echo false)" \
+    --argjson hum "$(if [[ $flags == *' human '* ]]; then echo true
+                     elif [[ $flags == *' unhuman '* ]]; then echo false
+                     else echo null
+                     fi)" '
       {id:$id, status:$s, comment:$c}
-      + (if $esc then {escalated:true} else {} end)')"
+      + (if $esc then {escalated:true} else {} end)
+      + (if $hum == null then {} else {human:$hum} end)')"
   mcp_tool update_task "$body" >/dev/null \
     || warn "could not move $key to $status"
 }
@@ -589,6 +640,7 @@ EOF
 # ------------------------------------------------------------- one task -----
 
 CURRENT_KEY=""
+CURRENT_LABEL=""            # 'key ("title")' for the task being claimed
 PI_PID=""
 SHUTTING_DOWN=0
 
@@ -610,6 +662,8 @@ on_signal() {
     printf 'the pi run was stopped early.\n' >>"$f"
     set_status "$CURRENT_KEY" "$ON_FAILURE" "$f" escalate
     rm -f "$f"
+    telegram_notify "kanzo-pi-loop: ${CURRENT_LABEL:-$CURRENT_KEY} \
+interrupted; moved to $ON_FAILURE (escalated)"
     CURRENT_KEY=""
   fi
   exit 130
@@ -618,6 +672,7 @@ trap on_signal INT TERM
 
 run_task() { # key -> 0 when pi finished cleanly
   local key="$1" workdir project prompt_file log_file started rc
+  local label="${CURRENT_LABEL:-$key}"
   project="${key%%#*}"
   workdir="$(workdir_for "$project")"
   log_file="$LOG_DIR/tasks/$(tr '/#:' '___' <<<"$key").log"
@@ -634,9 +689,18 @@ run_task() { # key -> 0 when pi finished cleanly
       printf 'Point the harness at it with --workdir DIR,\n'
       printf -- '--workdir-for %s=DIR,\n' "$project"
       printf 'or with a local directory in the project\x27s repo link.\n'
+      printf 'The task stays in todo but is marked human, so the loop skips\n'
+      printf 'it. Once the workdir is fixed, "kanzo-pi-loop recover --yes"\n'
+      printf 'hands it back to the agents.\n'
     } >"$f"
-    set_status "$key" "$ON_FAILURE" "$f" escalate
+    # A task that cannot even start is a configuration problem, not a task
+    # problem: it should never reach review. Park it in todo, marked human so
+    # next_task skips it (and so recover --yes can hand it back later).
+    set_status "$key" todo "$f" human
+    park_task "$key"
     rm -f "$f"
+    telegram_notify "kanzo-pi-loop: $label could not start \
+(workdir does not exist: $workdir); parked in todo, marked human"
     return 1
   fi
 
@@ -678,10 +742,10 @@ run_task() { # key -> 0 when pi finished cleanly
       head -c 14000 "$log_file"
       printf '\n\n(full pi output: %s)\n' "$log_file"
     } >"$handoff"
-    set_status "$key" review "$handoff"
+    set_status "$key" "$ON_SUCCESS" "$handoff"
     rm -f "$handoff"
-    log "$key -> review"
-    local done_msg="$key finished cleanly in $workdir"
+    log "$key -> $ON_SUCCESS"
+    local done_msg="$label finished cleanly in $workdir"
     done_msg+=" ($(duration "$started"))"
     telegram_notify "kanzo-pi-loop: $done_msg"
     return 0
@@ -715,7 +779,7 @@ run_task() { # key -> 0 when pi finished cleanly
   rm -f "$fail"
   log "$key -> $target (escalated, attempt $fails)"
   telegram_notify \
-    "kanzo-pi-loop: $key FAILED (exit $rc, attempt $fails) in $workdir"
+    "kanzo-pi-loop: $label FAILED (exit $rc, attempt $fails) in $workdir"
   return 1
 }
 
@@ -726,18 +790,47 @@ duration() { # start-iso -> human duration
   printf '%dm%02ds' $(( (e - s) / 60 )) $(( (e - s) % 60 ))
 }
 
-recover() { # move tasks left in doing (a killed run) back to todo
+recover() { # move tasks left in doing, and harness-parked tasks, back to todo
   need kanzo
-  local tasks keys k f n=0
+  local tasks entry k title f n=0 pk
   tasks="$(board_tasks)" || die "cannot read the board: is kanzo running?" 4
-  mapfile -t keys < <(jq -r \
-    '.[] | select(.status == "doing") | .key' <<<"$tasks")
-  if (( ${#keys[@]} == 0 )); then
-    echo "Nothing is stuck in doing."
+  # Two groups are dead weight until someone moves them:
+  #   - a killed run leaves its task in doing;
+  #   - a task the harness could not even start (e.g. a missing workdir) was
+  #     left in todo, marked human so the loop skips it. Only the marks the
+  #     harness made itself (parked.tsv) are recovered here, never tasks a
+  #     person made human on their own.
+  local -a stuck=() parked=()
+  mapfile -t stuck < <(jq -r \
+    '.[] | select(.status == "doing") | "\(.key)\t\(.title)"' <<<"$tasks")
+  if [[ -r "$PARK_FILE" ]]; then
+    while IFS=$'\t' read -r pk _; do
+      [[ -n "$pk" ]] || continue
+      entry="$(jq -r --arg k "$pk" \
+        '.[] | select(.key == $k) | "\(.key)\t\(.title)"' <<<"$tasks" \
+        | head -n1)"
+      [[ -n "$entry" ]] && parked+=("$entry")
+    done <"$PARK_FILE"
+  fi
+  if (( ${#stuck[@]} == 0 && ${#parked[@]} == 0 )); then
+    echo "Nothing to recover: no tasks stuck in doing or parked as human."
     return 0
   fi
-  echo "Tasks left in doing:"
-  for k in "${keys[@]}"; do echo "  $k"; done
+  if (( ${#stuck[@]} )); then
+    echo "Tasks left in doing (an interrupted or killed run):"
+    for entry in "${stuck[@]}"; do
+      IFS=$'\t' read -r k title <<<"$entry"
+      echo "  $k - $title"
+    done
+  fi
+  if (( ${#parked[@]} )); then
+    (( ${#stuck[@]} )) && echo
+    echo "Tasks parked as human by the harness (it could not start them):"
+    for entry in "${parked[@]}"; do
+      IFS=$'\t' read -r k title <<<"$entry"
+      echo "  $k - $title"
+    done
+  fi
   if (( ! RECOVER_YES )); then
     echo
     echo "These will not be picked up again until they move. Re-run with --yes"
@@ -745,11 +838,23 @@ recover() { # move tasks left in doing (a killed run) back to todo
     return 0
   fi
   board_up || die "cannot reach the board at $KANZO_URL" 4
-  for k in "${keys[@]}"; do
+  for entry in "${stuck[@]}"; do
+    k="${entry%%$'\t'*}"; title="${entry#*$'\t'}"
     f="$(mktemp)"
     printf 'Returned to todo by "kanzo-pi-loop recover --yes":\n' >"$f"
     printf 'the previous pi run did not finish.\n' >>"$f"
     set_status "$k" todo "$f"; rm -f "$f"; n=$(( n + 1 ))
+  done
+  for entry in "${parked[@]}"; do
+    k="${entry%%$'\t'*}"
+    f="$(mktemp)"
+    printf 'Handed back to the agents by "kanzo-pi-loop recover --yes":\n' >"$f"
+    printf 'the harness could not start this task before (see the comment\n' >>"$f"
+    printf 'above); the human mark is now cleared, so it will be claimed\n' >>"$f"
+    printf 'again. Check that the problem it reported is fixed.\n' >>"$f"
+    set_status "$k" todo "$f" unhuman; rm -f "$f"
+    unpark_task "$k"
+    n=$(( n + 1 ))
   done
   echo "Moved $n task(s) back to todo."
 }
@@ -764,11 +869,13 @@ claim_and_run() { # -> 0 ran a task, 1 nothing to do, 2 error
   }
   if [[ -z "$key" ]]; then return 1; fi
   CURRENT_KEY="$key"
-  log "claimed $key"
-  telegram_notify "kanzo-pi-loop: picked up $key"
+  CURRENT_LABEL="$(task_label "$key")"
+  log "claimed $CURRENT_LABEL"
+  telegram_notify "kanzo-pi-loop: picked up $CURRENT_LABEL"
   local rc=0
   run_task "$key" || rc=1
   CURRENT_KEY=""
+  CURRENT_LABEL=""
   if (( rc == 0 )); then
     DONE_COUNT=$(( DONE_COUNT + 1 ))
   else
@@ -802,7 +909,9 @@ dry_run() {
   echo "Next task: $key - $title"
   echo "Workdir:   $workdir"
   echo "pi:        $pi_cmd"
-  echo "Then:      $key -> review, or -> $ON_FAILURE and escalated on failure"
+  echo "Then:      $key -> $ON_SUCCESS, or -> $ON_FAILURE and escalated on"
+  echo "           failure; a task that cannot even start is parked in todo,"
+  echo "           marked human, until 'recover --yes'"
   echo
   echo "Prompt that would be sent to pi:"
   echo "------------------------------------------------------------"
@@ -863,6 +972,7 @@ pass --model to pin it"
 
   local exec_args=(run --wait --poll-secs "$POLL_SECS")
   [[ "$MAX_TASKS" != "0" ]] && exec_args+=(--max-tasks "$MAX_TASKS")
+  [[ "$ON_SUCCESS" != "review" ]] && exec_args+=(--on-success "$ON_SUCCESS")
   (( START_COMMENT )) || exec_args+=(--no-start-comment)
   (( QUIET )) && exec_args+=(--quiet)
   (( VERBOSE )) && exec_args+=(--verbose)
